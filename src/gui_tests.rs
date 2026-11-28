@@ -1833,8 +1833,8 @@ fn pixel_aspect_stretches_anamorphic_media() {
 }
 
 #[test]
-fn unsupported_h264_is_rejected_quickly_with_advice() {
-    // #10: GH5 „10bit 4:2:2“ (H.264 High 4:2:2) – sofort klare Meldung statt Decodierversuchen
+fn h264_10bit_422_is_imported_and_decoded() {
+    // #10: GH5 „10bit 4:2:2“ (H.264 High 4:2:2) kann Windows nicht; der eigene Decoder (libavcodec) übernimmt
     let Some(path) = crate::video::ts_tests_samples(&["mp4"]).into_iter().find(|p| p.to_string_lossy().contains("422")) else {
         eprintln!("keine 4:2:2-Beispieldatei, Test übersprungen");
         return;
@@ -1842,12 +1842,11 @@ fn unsupported_h264_is_rejected_quickly_with_advice() {
     let (p, _) = project();
     let mut h = H::new(p);
     let before = h.app.project.assets.len();
-    let t0 = std::time::Instant::now();
     h.app.import_file(path);
-    assert!(t0.elapsed() < std::time::Duration::from_secs(2), "schnell: {:?}", t0.elapsed());
-    let (_, why) = h.app.import_errors.last().expect("Fehlermeldung");
-    assert!(why.contains("4:2:2") && why.contains("HandBrake"), "{why}");
-    assert_eq!(h.app.project.assets.len(), before, "nicht importiert");
+    assert!(h.app.import_errors.is_empty(), "{:?}", h.app.import_errors);
+    assert_eq!(h.app.project.assets.len(), before + 1, "importiert");
+    let a = h.app.project.assets.last().unwrap();
+    assert!(a.has_video && a.width >= 1920.0 && a.fps > 20.0 && a.duration > 1.0, "{a:?}");
 }
 
 #[test]

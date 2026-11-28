@@ -3,6 +3,7 @@
 mod anim;
 mod app;
 mod app_ui;
+mod avc;
 mod editing;
 mod export;
 mod fx_edit;
@@ -38,8 +39,13 @@ fn main() -> eframe::Result {
         let _ = std::fs::write(std::env::temp_dir().join("video-superbe-panic.txt"), format!("{info}
 {}", std::backtrace::Backtrace::force_capture()));
     }));
-    video::init();
     let args: Vec<String> = std::env::args().collect();
+    // Kommandozeilen-Modi ohne Fenster im Multithread-Apartment, das Fenster braucht ein Single-Thread-Apartment
+    if args.get(1).is_some_and(|a| a.starts_with("--")) {
+        video::init();
+    } else {
+        video::init_ui();
+    }
     if args.get(1).map(String::as_str) == Some("--export") && args.len() >= 4 {
         return export_cli(&args[2], &args[3], args.get(4).is_some_and(|c| c.eq_ignore_ascii_case("hevc")));
     }

@@ -94,10 +94,14 @@ Projekte mit diesen Einstellungen lassen sich trotzdem öffnen und bearbeiten; d
 
 - **AVCHD (`.mts`, `.m2ts`)**: Windows springt in MPEG-Transportströmen ungenau (gut 1 s hinter das Ziel), die Zeitstempel
   beginnen oft erst bei 0,5–1 s, und der AC-3-Ton liegt nach einem Sprung einen Block (32 ms) zu früh. Video superbe gleicht
-  alle drei aus; getestet mit 50p-Material einer Panasonic FZ200.
+  alle drei aus; getestet mit 50p-Material einer Panasonic FZ200. Weil Media Foundation beim Tonlesen aus MPEG-TS
+  gelegentlich hängen blieb, läuft jeder Tonleser in einem eigenen Thread mit Zeitgrenze und wird bei Bedarf neu geöffnet.
 - **H.264 mit 10 Bit, 4:2:2 oder 4:4:4** (z. B. Panasonic GH5 „10bit 4:2:2“): kann der H.264-Decoder von Windows nicht.
-  Solche Dateien werden beim Import sofort mit einem Hinweis abgewiesen (in der Kamera 8 Bit / 4:2:0 wählen oder vorher
-  umwandeln). HEVC mit 10 Bit geht dagegen (siehe unten).
+  Dafür ist der H.264-Decoder aus FFmpeg eingebaut (`vendor/ffmpeg`, nur dieser Decoder, ohne Assembler). Full HD mit
+  10 Bit 4:2:2 decodiert er mit etwa 60 Bildern/s; für 4K mit 10 Bit reicht das nicht für Echtzeit.
+- **Leistung** (Full HD, 6 Prozessor-Threads): Export etwa 1,3× (GH5 10 Bit) bis 2× Echtzeit (H.264, HEVC), AVCHD 50p etwa
+  Echtzeit; Vorschau in Echtzeit ohne Aussetzer, Sprung 0,1–0,2 s. Messen mit
+  `cargo test --release perf_report -- --ignored --nocapture --test-threads=1` (Beispieldateien in `samples`).
 - **Fotos** werden nach ihrer EXIF-Ausrichtung gedreht (Hochkant-Aufnahmen aus Kamera und Handy).
 - Tests mit echten Kameradateien suchen sie im Ordner `samples` neben dem Repository (oder in `VSB_SAMPLES`) und werden
   ohne diese Dateien übersprungen.
@@ -166,4 +170,6 @@ VideoSuperbe.exe --gpuinfo                                 # Grafikkarte, HEVC-D
 
 - libde265 (`vendor/libde265`): LGPL-3.0, Lizenztext `vendor/libde265/COPYING`, Änderung siehe `vendor/libde265/ABOUT.txt`.
   Der Quellcode liegt diesem Repository bei; die EXE bindet ihn statisch ein.
+- FFmpeg (`vendor/ffmpeg`, Ausschnitt mit dem H.264-Decoder aus libavcodec/libavutil 7.1.1): LGPL-2.1 oder später, Lizenztext
+  `vendor/ffmpeg/COPYING.LGPLv2.1`, Herkunft und Auswahl siehe `vendor/ffmpeg/README.md`. Unverändert, statisch eingebunden.
 - Rust-Bibliotheken (eframe/egui, image, rfd, serde, uuid, ab_glyph, windows) unter MIT bzw. Apache-2.0.

@@ -3,7 +3,7 @@
 use std::path::Path;
 use windows::core::{GUID, HSTRING, PCWSTR};
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
@@ -51,9 +51,20 @@ fn make_d3d_manager() -> Option<IMFDXGIDeviceManager> {
     }
 }
 
+/// COM und Media Foundation für den aktuellen Thread. Arbeits-Threads laufen im Multithread-Apartment: Ein
+/// Single-Thread-Apartment müsste Fenster-Nachrichten verarbeiten, solange es in `ReadSample` wartet; sonst verklemmt
+/// sich z. B. der AC-3-Decoder von Windows (DolbyDecMFT) beim Lesen von AVCHD gelegentlich. Ist der Thread schon
+/// angemeldet (Oberflächen-Thread, siehe `init_ui`), bleibt es dabei.
 pub fn init() {
     unsafe {
-        // winit (Drag & Drop, OleInitialize) verlangt ein Single-Thread-Apartment.
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    }
+}
+
+/// Für den Oberflächen-Thread vor allem anderen: winit (Drag & Drop, OleInitialize) verlangt ein Single-Thread-Apartment.
+pub fn init_ui() {
+    unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
     }
@@ -62,6 +73,7 @@ pub fn init() {
 /// H.264-Profile, die der Decoder von Windows nicht kann: High 10 (110), High 4:2:2 (122, z. B. Panasonic GH5 „10bit
 /// 4:2:2“), High 4:4:4 (244). Liefert die Fehlermeldung oder `None`.
 pub(crate) fn unsupported_h264(path: &Path) -> Option<String> {
+    init();
     unsafe {
         let wpath = HSTRING::from(path.as_os_str());
         let r = MFCreateSourceReaderFromURL(PCWSTR(wpath.as_ptr()), None).ok()?;
@@ -156,6 +168,8 @@ pub struct Decoder {
     reader: Option<IMFSourceReader>,
     /// Eigener H.265-Decoder, wenn Windows das Video nicht decodieren kann.
     hevc: Option<Box<crate::hevc::HevcSource>>,
+    /// Eigener H.264-Decoder (libavcodec) für 10 Bit, 4:2:2 und 4:4:4, die Windows nicht kann (#10).
+    avc: Option<Box<crate::avc::AvcSource>>,
     pub info: Info,
     stride_w: usize,
     stride_h: usize,
@@ -201,9 +215,33 @@ impl Decoder {
     pub fn open(path: &Path) -> Result<Self, String> {
         init();
         // H.264 mit 10 Bit bzw. 4:2:2 kann Windows nicht decodieren; gar nicht erst versuchen (manche Grafiktreiber hängen
-        // dabei, #10)
+        // dabei, #10), sondern den eigenen Decoder (libavcodec) nehmen
         if let Some(e) = unsupported_h264(path) {
-            return Err(e);
+            let mut a = crate::avc::AvcSource::open(path).map_err(|ae| {
+                dbg(&format!("H.264-Decoder: {ae}"));
+                e
+            })?;
+            let step = if a.info.width > 1280 { 2 } else { 1 };
+            let first = a.frame_at(0.0, step);
+            let next_time = first.as_ref().map_or(-1.0, |f| f.time);
+            return Ok(Decoder {
+                reader: None,
+                info: a.info.clone(),
+                hevc: None,
+                avc: Some(Box::new(a)),
+                stride_w: 0,
+                stride_h: 0,
+                stride: 0,
+                rgb: false,
+                flip: false,
+                step,
+                last: first,
+                next_time,
+                eof: false,
+                first_time: 0.0,
+                t_off: 0.0,
+                seek_back: 0.0,
+            });
         }
         let mut last_err = String::new();
         // H.265 (HEVC) in MP4/MOV: eigener Weg über die Grafikkarte bzw. libde265, ohne Umweg über Media Foundation
@@ -236,6 +274,7 @@ impl Decoder {
                     reader: None,
                     info: h.info.clone(),
                     hevc: Some(Box::new(h)),
+                    avc: None,
                     stride_w: 0,
                     stride_h: 0,
                     stride: 0,
@@ -309,6 +348,7 @@ impl Decoder {
             Ok(Decoder {
                 reader: Some(reader),
                 hevc: None,
+                avc: None,
                 info,
                 stride_w: w as usize,
                 stride_h: h as usize,
@@ -370,22 +410,24 @@ impl Decoder {
                 }
             } else if src.len() >= st * h * 3 / 2 {
                 let (yp, uv) = src.split_at(st * ph);
-                for oy in 0..oh {
-                    let y = oy * step;
-                    let yrow = &yp[y * st..y * st + w];
-                    let uvrow = &uv[(y / 2) * st..(y / 2) * st + w];
-                    let drow = &mut out[oy * ow * 4..(oy + 1) * ow * 4];
-                    for ox in 0..ow {
-                        let x = ox * step;
-                        let c = (yrow[x] as i32 - 16) * 1192;
-                        let u = uvrow[x & !1] as i32 - 128;
-                        let v = uvrow[(x & !1) + 1] as i32 - 128;
-                        let d = ox * 4;
-                        drow[d] = ((c + 1836 * v) >> 10).clamp(0, 255) as u8;
-                        drow[d + 1] = ((c - 218 * u - 546 * v) >> 10).clamp(0, 255) as u8;
-                        drow[d + 2] = ((c + 2163 * u) >> 10).clamp(0, 255) as u8;
+                // Zeilenbänder parallel (Full HD sonst einige Millisekunden je Bild auf einem Kern)
+                crate::render::par_rows(&mut out, ow * 4, |oy0, band| {
+                    for (r, drow) in band.chunks_mut(ow * 4).enumerate() {
+                        let y = (oy0 + r) * step;
+                        let yrow = &yp[y * st..y * st + w];
+                        let uvrow = &uv[(y / 2) * st..(y / 2) * st + w];
+                        for ox in 0..ow {
+                            let x = ox * step;
+                            let c = (yrow[x] as i32 - 16) * 1192;
+                            let u = uvrow[x & !1] as i32 - 128;
+                            let v = uvrow[(x & !1) + 1] as i32 - 128;
+                            let d = ox * 4;
+                            drow[d] = ((c + 1836 * v) >> 10).clamp(0, 255) as u8;
+                            drow[d + 1] = ((c - 218 * u - 546 * v) >> 10).clamp(0, 255) as u8;
+                            drow[d + 2] = ((c + 2163 * u) >> 10).clamp(0, 255) as u8;
+                        }
                     }
-                }
+                });
             }
             let (w, h) = (ow, oh);
             let _ = buf.Unlock();
@@ -407,6 +449,17 @@ impl Decoder {
                 }
             }
             if let Some(f) = h.frame_at(t, self.step) {
+                self.last = Some(f);
+            }
+            return self.last.as_ref();
+        }
+        if let Some(a) = self.avc.as_mut() {
+            if let Some(f) = &self.last {
+                if t >= f.time && t < f.time + frame_dt {
+                    return self.last.as_ref();
+                }
+            }
+            if let Some(f) = a.frame_at(t, self.step) {
                 self.last = Some(f);
             }
             return self.last.as_ref();
@@ -440,12 +493,15 @@ impl Decoder {
                 self.last = None;
                 let Some(f) = self.read_one() else { break };
                 let late = f.time > t && f.time > self.first_time + 1e-6;
+                let landed = f.time;
                 self.next_time = f.time;
                 self.last = Some(f);
                 if !late || to <= -self.t_off || back >= 16.0 {
                     break;
                 }
-                back = if back == 0.0 { 0.5 } else { back * 2.0 };
+                // so weit zurück, wie der Sprung danebenlag, plus eine halbe Sekunde (etwa eine GOP) Reserve, jedenfalls
+                // weiter als zuletzt. Wenig Vorlesen = schnelles Scrubben (AVCHD: ~1,2 s Abweichung)
+                back = (landed - to + 0.5).max(back + 0.25);
                 self.seek_back = back;
             }
             if self.last.as_ref().is_some_and(|f| f.time + frame_dt > t) {
@@ -588,13 +644,15 @@ impl AsyncDecoder {
                 while let Ok(n) = rx.try_recv() {
                     t = n; // nur die neueste Anfrage zählt
                 }
-                let (covered, newest, len) = {
+                // Vorrat zählt nur Bilder, die noch kommen; die bis zu 0,5 s alten (schon gezeigten) nicht, sonst gilt der
+                // Puffer bei 50/60 Bildern/s ständig als voll und es wird nur noch auf Abruf decodiert (Ruckeln)
+                let (covered, newest, ahead) = {
                     let g = sh.lock().unwrap();
-                    (g.frames.iter().any(|f| f.time <= t && t < f.time + dt * 1.01), g.frames.back().map(|f| f.time), g.frames.len())
+                    (g.frames.iter().any(|f| f.time <= t && t < f.time + dt * 1.01), g.frames.back().map(|f| f.time), g.frames.iter().filter(|f| f.time > t).count())
                 };
                 let want = if !covered {
                     Some((t, false))
-                } else if len < PREFETCH_FRAMES && newest.is_some_and(|n| n < t + dt * PREFETCH_FRAMES as f64) {
+                } else if ahead < PREFETCH_FRAMES && newest.is_some_and(|n| n < t + dt * PREFETCH_FRAMES as f64) {
                     Some((newest.unwrap() + 1.5 * dt, true))
                 } else {
                     None
@@ -789,5 +847,136 @@ mod ts_tests {
             prev = Some(f.rgba);
         }
         assert!(n >= 95 && dups <= 1, "{n} Bilder, davon {dups} Wiederholungen");
+    }
+}
+
+/// Leistungsmessung (nur auf Anfrage): `cargo test --release perf_report -- --ignored --nocapture --test-threads=1`
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Vergleichsmaterial: Ausschnitt der GH5-Datei als 8-Bit-H.264 (Windows-Decoder) und als HEVC (eigener Weg).
+    fn references(src: &Path) -> Vec<(String, std::path::PathBuf)> {
+        use crate::export::*;
+        use crate::model::*;
+        let mut v = vec![];
+        let Ok(info) = probe(src) else { return v };
+        for (name, codec) in [("H.264 8 Bit 1080p (Windows)", VideoCodec::H264), ("HEVC 1080p (eigener Decoder)", VideoCodec::Hevc)] {
+            if codec == VideoCodec::Hevc && !encoders().iter().any(|c| c.codec == VideoCodec::Hevc) {
+                continue;
+            }
+            let out = std::env::temp_dir().join("video-superbe-tests").join(format!("perf_ref_{codec:?}.mp4"));
+            if !out.exists() {
+                let mut p = Project::default();
+                let a = MediaAsset { path: src.to_string_lossy().into_owned(), name: "src".into(), duration: info.duration, has_video: true, width: info.width as f64, height: info.height as f64, fps: info.fps, ..Default::default() };
+                let aid = a.id;
+                p.assets.push(a);
+                p.tracks[0].clips.push(crate::render::tests::clip(aid, 0.0, 8.0));
+                (p.render_width, p.render_height, p.fps) = (1920, 1080, info.fps.round() as i64);
+                let mut o = ExportOpts::from_project(&p);
+                (o.codec, o.video_kbps) = (codec, 15000);
+                if export(&p, &out, &o, &mut |_| true).is_err() {
+                    continue;
+                }
+            }
+            v.push((name.to_string(), out));
+        }
+        v
+    }
+
+    fn measure(name: &str, path: &Path) {
+        let t0 = Instant::now();
+        let Ok(mut d) = Decoder::open(path) else {
+            eprintln!("{name}: nicht lesbar");
+            return;
+        };
+        let open = t0.elapsed();
+        let (fps, dur) = (d.info.fps, d.info.duration);
+        let n = ((fps * 4.0) as usize).min(((dur - 1.5) * fps) as usize).max(10);
+        // Durchlesen in voller (Export) und halber Auflösung (Vorschau)
+        let mut rates = vec![];
+        for step in [1usize, 2] {
+            d.step = step;
+            let _ = d.frame_at(0.5);
+            let t = Instant::now();
+            for i in 0..n {
+                let _ = d.frame_at(0.5 + (i + 1) as f64 / fps);
+            }
+            rates.push(n as f64 / t.elapsed().as_secs_f64());
+        }
+        // zufällige Sprünge (feste Folge)
+        d.step = 2;
+        let mut seeks = vec![];
+        let mut x = 0.37f64;
+        for _ in 0..12 {
+            x = (x * 7.31 + 0.13).fract();
+            let t = Instant::now();
+            let _ = d.frame_at(x * (dur - 0.5));
+            seeks.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let avg = seeks.iter().sum::<f64>() / seeks.len() as f64;
+        let max = seeks.iter().cloned().fold(0.0, f64::max);
+        // Echtzeit-Wiedergabe über den Hintergrund-Decoder der Vorschau: 4 s ab 1,0 s
+        let ad = AsyncDecoder::spawn(path.to_path_buf(), || {});
+        ad.request(1.0);
+        let wait = Instant::now();
+        while ad.frame_for(1.0).is_none() && wait.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (mut ticks, mut late) = (0, 0);
+        let start = Instant::now();
+        let span = 4.0f64.min(dur - 1.5);
+        while start.elapsed().as_secs_f64() < span {
+            let t = 1.0 + start.elapsed().as_secs_f64();
+            ad.request(t);
+            ticks += 1;
+            let got = ad.frame_for(t).map(|f| f.time);
+            if !got.is_some_and(|ft| ft <= t + 1e-6 && t - ft < 1.5 / fps) {
+                late += 1;
+                if std::env::var_os("VSB_PERF_DETAIL").is_some() {
+                    eprintln!("  t={t:.3} Bild {got:?}");
+                }
+            }
+            std::thread::sleep(Duration::from_secs_f64(1.0 / 60.0)); // Bildschirm mit 60 Hz
+        }
+        // Export: 3 s ab 1,0 s in Originalgröße als H.264 (Rendern, Decodieren, Codieren, Ton)
+        let exp = {
+            use crate::model::*;
+            let mut p = Project::default();
+            let a = MediaAsset { path: path.to_string_lossy().into_owned(), name: "x".into(), duration: dur, has_video: true, has_audio: d.info.has_audio, width: d.info.width as f64, height: d.info.height as f64, fps, ..Default::default() };
+            let aid = a.id;
+            p.assets.push(a);
+            let mut c = crate::render::tests::clip(aid, 0.0, 3.0f64.min(dur - 1.2));
+            c.source_in = 1.0;
+            p.tracks[0].clips.push(c.clone());
+            if d.info.has_audio {
+                p.tracks[1].clips.push(Clip { part: ClipPart::Audio, ..c.clone() });
+            }
+            (p.render_width, p.render_height, p.fps) = (d.info.width as i64, d.info.height as i64, fps.round() as i64);
+            let out = std::env::temp_dir().join("video-superbe-tests").join("perf_export.mp4");
+            let t = Instant::now();
+            let ok = crate::export::export(&p, &out, &crate::export::ExportOpts::from_project(&p), &mut |_| true).is_ok();
+            if ok { c.duration / t.elapsed().as_secs_f64() } else { 0.0 }
+        };
+        eprintln!(
+            "{name:<34} Export {exp:.2}× Echtzeit");
+        eprintln!(
+            "{name:<34} {:>4}x{:<4} {:>3.0} fps | Öffnen {:>5.0} ms | Durchlesen voll {:>5.1} Bilder/s, halb {:>5.1} Bilder/s | Sprung Ø {:>4.0} ms, max {:>4.0} ms | Echtzeit: {late} von {ticks} Abfragen ohne passendes Bild",
+            d.info.width, d.info.height, fps, open.as_secs_f64() * 1000.0, rates[0], rates[1], avg, max
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_report() {
+        let mut files: Vec<(String, std::path::PathBuf)> = ts_tests::samples(&["mts", "m2ts", "mp4"]).into_iter().map(|p| (p.file_name().unwrap().to_string_lossy().chars().take(34).collect(), p)).collect();
+        if let Some(gh5) = files.iter().find(|f| f.1.to_string_lossy().contains("422")).map(|f| f.1.clone()) {
+            files.extend(references(&gh5));
+        }
+        eprintln!("Prozessor-Threads: {}", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0));
+        for (name, p) in files {
+            measure(&name, &p);
+        }
     }
 }

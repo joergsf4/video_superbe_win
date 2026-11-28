@@ -12,7 +12,7 @@ const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
 pub struct AudioDecoder {
-    reader: IMFSourceReader,
+    io: Io,
     /// Decodierte Frames (Stereo interleaved), `buf_start` = Frame-Index des ersten Eintrags.
     buf: Vec<f32>,
     buf_start: i64,
@@ -26,7 +26,138 @@ pub struct AudioDecoder {
     /// MPEG-TS: nach einem Sprung liefert der Decoder (AC-3) den Inhalt um einen Block später, als der Zeitstempel sagt
     ts_file: bool,
     after_seek: bool,
+    /// der Leser hing und wurde ersetzt: die Leseposition ist verloren
+    lost: bool,
 }
+
+/// Höchstens so lange darf ein Aufruf an Media Foundation dauern; danach gilt der Leser als hängend.
+const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+enum Cmd {
+    /// Position in 100 ns
+    Seek(i64),
+    Read,
+    /// Test: Leser bleibt hängen
+    #[cfg(test)]
+    Stall,
+}
+
+enum Reply {
+    Ready(Result<(), String>),
+    Seeked,
+    /// Flags, Zeitstempel (100 ns), Daten (`None` ohne Sample), Fehler
+    Sample(u32, i64, Option<Vec<f32>>, bool),
+}
+
+/// Media-Foundation-Leser in einem eigenen Thread. Grund: In MPEG-TS (AVCHD) kehrt `ReadSample` nach einem Sprung
+/// gelegentlich nie zurück (gemessen: etwa jeder zehnte Testlauf unter Last), und ein hängender Aufruf lässt sich nicht
+/// abbrechen. Mit Zeitgrenze wird der hängende Leser aufgegeben (sein Thread bleibt liegen) und die Datei neu geöffnet.
+struct Io {
+    tx: std::sync::mpsc::Sender<Cmd>,
+    rx: std::sync::mpsc::Receiver<Reply>,
+    path: std::path::PathBuf,
+    rate: u32,
+    channels: u32,
+}
+
+unsafe fn create_reader(path: &Path, rate: u32, channels: u32) -> Result<IMFSourceReader, String> {
+    unsafe {
+        let wpath = HSTRING::from(path.as_os_str());
+        let reader = MFCreateSourceReaderFromURL(PCWSTR(wpath.as_ptr()), None).map_err(|e| format!("Datei nicht lesbar: {e}"))?;
+        reader.GetNativeMediaType(AUDIO, 0).map_err(|_| "Kein Tonstrom".to_string())?;
+        let _ = reader.SetStreamSelection(VIDEO, false);
+        let mt = MFCreateMediaType().map_err(|e| e.to_string())?;
+        let e = |e: windows::core::Error| e.to_string();
+        mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(e)?;
+        mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float).map_err(e)?;
+        mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels).map_err(e)?;
+        mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate).map_err(e)?;
+        mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32).map_err(e)?;
+        mt.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4 * channels).map_err(e)?;
+        mt.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * 4 * channels).map_err(e)?;
+        mt.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1).map_err(e)?;
+        reader.SetCurrentMediaType(AUDIO, None, &mt).map_err(|er| format!("Tonformat: {er}"))?;
+        reader.SetStreamSelection(AUDIO, true).map_err(e)?;
+        Ok(reader)
+    }
+}
+
+impl Io {
+    fn spawn(path: &Path, rate: u32, channels: u32) -> Result<Io, String> {
+        let (tx, crx) = std::sync::mpsc::channel::<Cmd>();
+        let (ctx, rx) = std::sync::mpsc::channel::<Reply>();
+        let p = path.to_path_buf();
+        std::thread::spawn(move || {
+            crate::video::init();
+            let reader = match unsafe { create_reader(&p, rate, channels) } {
+                Ok(r) => {
+                    let _ = ctx.send(Reply::Ready(Ok(())));
+                    r
+                }
+                Err(e) => {
+                    let _ = ctx.send(Reply::Ready(Err(e)));
+                    return;
+                }
+            };
+            while let Ok(cmd) = crx.recv() {
+                let reply = match cmd {
+                    #[cfg(test)]
+                    Cmd::Stall => {
+                        std::thread::sleep(IO_TIMEOUT * 2);
+                        return;
+                    }
+                    Cmd::Seek(pos) => unsafe {
+                        let v = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(pos);
+                        let _ = reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &v);
+                        Reply::Seeked
+                    },
+                    Cmd::Read => unsafe {
+                        let (mut flags, mut ts) = (0u32, 0i64);
+                        let mut sample: Option<IMFSample> = None;
+                        if reader.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).is_err() {
+                            Reply::Sample(flags, ts, None, true)
+                        } else {
+                            let data = sample.and_then(|s| s.ConvertToContiguousBuffer().ok()).and_then(|b| {
+                                let (mut p, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
+                                b.Lock(&mut p, None, Some(&mut len)).ok()?;
+                                let v = std::slice::from_raw_parts(p as *const f32, len as usize / 4).to_vec();
+                                let _ = b.Unlock();
+                                Some(v)
+                            });
+                            Reply::Sample(flags, ts, data, false)
+                        }
+                    },
+                };
+                if ctx.send(reply).is_err() {
+                    return;
+                }
+            }
+        });
+        match rx.recv_timeout(IO_TIMEOUT * 3) {
+            Ok(Reply::Ready(Ok(()))) => Ok(Io { tx, rx, path: path.to_path_buf(), rate, channels }),
+            Ok(Reply::Ready(Err(e))) => Err(e),
+            _ => Err("Datei nicht lesbar: Zeitüberschreitung beim Öffnen".into()),
+        }
+    }
+
+    /// Befehl ausführen; `None`, wenn der Leser hängt (er ist dann bereits durch einen neuen ersetzt).
+    fn call(&mut self, cmd: Cmd) -> Option<Reply> {
+        if self.tx.send(cmd).is_ok() {
+            if let Ok(r) = self.rx.recv_timeout(IO_TIMEOUT) {
+                return Some(r);
+            }
+        }
+        crate::video::dbg(&format!("Tonleser hängt, öffne {} neu", self.path.display()));
+        HUNG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(io) = Io::spawn(&self.path, self.rate, self.channels) {
+            *self = io;
+        }
+        None
+    }
+}
+
+/// Zahl der aufgegebenen, hängenden Tonleser (Diagnose und Tests).
+pub static HUNG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl AudioDecoder {
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -36,44 +167,32 @@ impl AudioDecoder {
     /// `rate`/`channels`: Zielformat der decodierten Daten (Stereo 48 kHz für die Wiedergabe, Mono 8 kHz für Wellenformen).
     pub fn open_format(path: &Path, rate: u32, channels: u32) -> Result<Self, String> {
         crate::video::init();
-        unsafe {
-            let wpath = HSTRING::from(path.as_os_str());
-            let reader = MFCreateSourceReaderFromURL(PCWSTR(wpath.as_ptr()), None)
-                .map_err(|e| format!("Datei nicht lesbar: {e}"))?;
-            reader.GetNativeMediaType(AUDIO, 0).map_err(|_| "Kein Tonstrom".to_string())?;
-            let _ = reader.SetStreamSelection(VIDEO, false);
-            let mt = MFCreateMediaType().map_err(|e| e.to_string())?;
-            let e = |e: windows::core::Error| e.to_string();
-            mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(e)?;
-            mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float).map_err(e)?;
-            mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels).map_err(e)?;
-            mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate).map_err(e)?;
-            mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32).map_err(e)?;
-            mt.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4 * channels).map_err(e)?;
-            mt.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * 4 * channels).map_err(e)?;
-            mt.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1).map_err(e)?;
-            reader.SetCurrentMediaType(AUDIO, None, &mt).map_err(|er| format!("Tonformat: {er}"))?;
-            reader.SetStreamSelection(AUDIO, true).map_err(e)?;
-            let off = (crate::video::time_offset(path) * RATE as f64).round() as i64;
-            Ok(Self { reader, buf: vec![], buf_start: 0, pos: None, eof: false, off, seek_back: 0, ts_file: crate::video::is_ts(path), after_seek: false })
-        }
+        let io = Io::spawn(path, rate, channels)?;
+        let off = (crate::video::time_offset(path) * RATE as f64).round() as i64;
+        Ok(Self { io, buf: vec![], buf_start: 0, pos: None, eof: false, off, seek_back: 0, ts_file: crate::video::is_ts(path), after_seek: false, lost: false })
     }
 
     /// Springt vor `frame`. Media Foundation landet in MPEG-TS (AVCHD) oft hinter dem Ziel; dann früher ansetzen,
-    /// sonst fehlt nach jedem Sprung ein Stück Ton (#6).
+    /// sonst fehlt nach jedem Sprung ein Stück Ton (#6). Hängt der Leser, wird er neu geöffnet und der Sprung wiederholt.
     fn seek(&mut self, frame: i64) {
         let mut back = self.seek_back;
+        let mut stuck = 0;
+        self.lost = false;
         loop {
             let to = (frame - back).max(-self.off);
-            unsafe {
-                let v = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from((to + self.off) * 10_000_000 / RATE);
-                let _ = self.reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &v);
-            }
+            let ok = self.io.call(Cmd::Seek((to + self.off) * 10_000_000 / RATE)).is_some();
             self.buf.clear();
             self.buf_start = -1;
             self.eof = false;
             self.after_seek = true;
-            if !self.pull() || self.buf_start <= frame || to <= -self.off || back >= 16 * RATE {
+            if !ok || !self.pull() {
+                if self.eof || stuck >= 2 {
+                    break;
+                }
+                stuck += 1;
+                continue;
+            }
+            if self.buf_start <= frame || to <= -self.off || back >= 16 * RATE {
                 break;
             }
             back = if back == 0 { RATE / 2 } else { back * 2 };
@@ -81,38 +200,32 @@ impl AudioDecoder {
         }
     }
 
-    /// Hängt das nächste decodierte Sample an. Gibt false zurück, wenn nichts mehr kommt.
+    /// Hängt das nächste decodierte Sample an. Gibt false zurück, wenn nichts mehr kommt oder der Leser hing.
     fn pull(&mut self) -> bool {
-        unsafe {
-            let (mut flags, mut ts) = (0u32, 0i64);
-            let mut sample: Option<IMFSample> = None;
-            if self.reader.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).is_err() {
-                self.eof = true;
-                return false;
-            }
-            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                self.eof = true;
-            }
-            let Some(sample) = sample else { return !self.eof };
-            let Ok(b) = sample.ConvertToContiguousBuffer() else { return !self.eof };
-            let (mut p, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
-            if b.Lock(&mut p, None, Some(&mut len)).is_err() {
-                return !self.eof;
-            }
-            let n = len as usize / 4;
-            let data = std::slice::from_raw_parts(p as *const f32, n);
-            if self.buf_start < 0 {
-                self.buf_start = ts * RATE / 10_000_000 - self.off;
-                // gemessen an AVCHD (AC-3): ohne Ausgleich liegt der Ton nach jedem Sprung 32 ms (ein Block) zu früh (#6)
-                if self.after_seek && self.ts_file {
-                    self.buf_start += (n / 2) as i64;
-                }
-                self.after_seek = false;
-            }
-            self.buf.extend_from_slice(data);
-            let _ = b.Unlock();
-            true
+        let Some(Reply::Sample(flags, ts, data, err)) = self.io.call(Cmd::Read) else {
+            // hängender Leser wurde ersetzt; die Position ist verloren
+            self.lost = true;
+            return false;
+        };
+        if err {
+            self.eof = true;
+            return false;
         }
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            self.eof = true;
+        }
+        let Some(data) = data else { return !self.eof };
+        let n = data.len();
+        if self.buf_start < 0 {
+            self.buf_start = ts * RATE / 10_000_000 - self.off;
+            // gemessen an AVCHD (AC-3): ohne Ausgleich liegt der Ton nach jedem Sprung 32 ms (ein Block) zu früh (#6)
+            if self.after_seek && self.ts_file {
+                self.buf_start += (n / 2) as i64;
+            }
+            self.after_seek = false;
+        }
+        self.buf.extend_from_slice(&data);
+        true
     }
 
     /// `n` Stereo-Frames ab Frame-Index `start` (zeitlich gesehen: start/48000 s). Fehlendes wird mit Stille gefüllt.
@@ -122,10 +235,17 @@ impl AudioDecoder {
             self.seek(start);
         }
         let end = start + n as i64;
-        while !self.eof && (self.buf_start < 0 || self.buf_start + (self.buf.len() / 2) as i64 <= end) {
-            if !self.pull() {
+        for attempt in 0..2 {
+            while !self.eof && (self.buf_start < 0 || self.buf_start + (self.buf.len() / 2) as i64 <= end) {
+                if !self.pull() {
+                    break;
+                }
+            }
+            // Leser hing mitten im Lesen: neu ansetzen
+            if !self.lost || attempt == 1 {
                 break;
             }
+            self.seek(start);
         }
         if self.buf_start >= 0 {
             let have = (self.buf.len() / 2) as i64;
@@ -141,7 +261,7 @@ impl AudioDecoder {
             self.buf.drain(..drop * 2);
             self.buf_start += drop as i64;
         }
-        self.pos = Some(end);
+        self.pos = if self.lost { None } else { Some(end) };
         out
     }
 }
@@ -439,6 +559,24 @@ pub mod tests {
         // hinter dem Ende: Stille
         let c = d.read(RATE * 2, 1000);
         assert!(rms(&c) < 1e-6);
+    }
+
+    #[test]
+    fn a_hanging_reader_is_replaced_and_reading_continues() {
+        // Media Foundation kann in `ReadSample` hängen bleiben; dann wird der Leser ersetzt und an derselben Stelle
+        // weitergelesen
+        let wav = write_sine_wav("hang_tone.wav", 440.0, 3.0, 48000, 0.5);
+        let mut seq = AudioDecoder::open(&wav).unwrap();
+        let want = seq.read(48000, 4800);
+        let mut d = AudioDecoder::open(&wav).unwrap();
+        let _ = d.read(24000, 4800);
+        let before = HUNG.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(d.io.call(Cmd::Stall).is_none(), "Zeitgrenze greift");
+        assert!(HUNG.load(std::sync::atomic::Ordering::Relaxed) > before);
+        d.pos = None; // wie nach einem Hänger in `pull`
+        let got = d.read(48000, 4800);
+        let err = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(err < 1e-4, "nach dem Ersetzen dieselben Samples: {err}");
     }
 
     #[test]

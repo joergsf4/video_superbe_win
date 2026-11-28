@@ -64,22 +64,78 @@ pub trait FrameSource {
     fn frame(&mut self, asset: &MediaAsset, t: f64) -> Option<MediaFrame>;
 }
 
-/// Blockierendes Decodieren in voller Auflösung (Export, Tests).
+/// Blockierendes Decodieren in voller Auflösung (Export, Tests). Je Medium decodiert ein eigener Thread; nach jeder
+/// Anfrage legt er schon das voraussichtlich nächste Bild bereit (gleicher Zeitabstand wie zuletzt). So läuft beim
+/// Export das Decodieren parallel zum Zusammensetzen und Codieren.
 #[derive(Default)]
 pub struct BlockingFrames {
-    decoders: HashMap<Uuid, Option<Decoder>>,
+    decoders: HashMap<Uuid, Option<Prefetch>>,
+}
+
+struct Prefetch {
+    tx: std::sync::mpsc::Sender<f64>,
+    rx: std::sync::mpsc::Receiver<(f64, Option<Arc<Frame>>)>,
+    /// angefragte, noch nicht abgeholte Zeit (Vorausdecodierung)
+    pending: Option<f64>,
+    last_t: Option<f64>,
+}
+
+impl Prefetch {
+    fn spawn(path: &Path) -> Option<Prefetch> {
+        let (tx, crx) = std::sync::mpsc::channel::<f64>();
+        let (ctx, rx) = std::sync::mpsc::channel();
+        let (otx, orx) = std::sync::mpsc::channel::<bool>();
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            crate::video::init();
+            let Ok(mut d) = Decoder::open_checked(&path) else {
+                let _ = otx.send(false);
+                return;
+            };
+            d.step = 1;
+            d.last = None;
+            let _ = otx.send(true);
+            while let Ok(t) = crx.recv() {
+                let f = d.frame_at(t).map(|f| Arc::new(Frame { width: f.width, height: f.height, rgba: f.rgba.clone(), time: f.time }));
+                if ctx.send((t, f)).is_err() {
+                    return;
+                }
+            }
+        });
+        orx.recv().ok()?.then_some(Prefetch { tx, rx, pending: None, last_t: None })
+    }
+
+    fn get(&mut self, t: f64) -> Option<Arc<Frame>> {
+        let mut hit = None;
+        if let Some(p) = self.pending.take() {
+            let (pt, f) = self.rx.recv().ok()?;
+            if (p - t).abs() < 1e-9 && (pt - t).abs() < 1e-9 {
+                hit = Some(f);
+            }
+        }
+        let f = match hit {
+            Some(f) => f,
+            None => {
+                self.tx.send(t).ok()?;
+                self.rx.recv().ok()?.1
+            }
+        };
+        // nächstes Bild vorausdecodieren, wenn es vorwärts geht
+        if let Some(lt) = self.last_t {
+            let dt = t - lt;
+            if dt > 0.0 && dt < 1.0 && self.tx.send(t + dt).is_ok() {
+                self.pending = Some(t + dt);
+            }
+        }
+        self.last_t = Some(t);
+        f
+    }
 }
 
 impl FrameSource for BlockingFrames {
     fn frame(&mut self, asset: &MediaAsset, t: f64) -> Option<Arc<Frame>> {
-        let dec = self.decoders.entry(asset.id).or_insert_with(|| {
-            let mut d = Decoder::open_checked(Path::new(&asset.path)).ok()?;
-            d.step = 1;
-            d.last = None;
-            Some(d)
-        });
-        let f = dec.as_mut()?.frame_at(t)?;
-        Some(Arc::new(Frame { width: f.width, height: f.height, rgba: f.rgba.clone(), time: f.time }))
+        let dec = self.decoders.entry(asset.id).or_insert_with(|| Prefetch::spawn(Path::new(&asset.path)));
+        dec.as_mut()?.get(t)
     }
 }
 
@@ -822,7 +878,7 @@ fn threads() -> usize {
 }
 
 /// Teilt `buf` (Zeilen à `row_len`) in waagerechte Bänder und ruft `f(erste Zeile, Band)` je Band auf (parallel).
-fn par_rows<T: Send>(buf: &mut [T], row_len: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+pub(crate) fn par_rows<T: Send>(buf: &mut [T], row_len: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     let rows = if row_len == 0 { 0 } else { buf.len() / row_len };
     #[cfg(test)]
     let serial = tests::SERIAL.with(|s| s.get());
@@ -908,6 +964,42 @@ fn blit(dst: &mut [u8], dw: usize, dh: usize, d: &Draw) {
     // Umrechnung von der Lage im gezeichneten Bild auf die Leinwand bei Größe 1 (für die Maske)
     let inv_s = 1.0 / ((d.tr.scale as f32).max(0.01) * d.zoom);
     if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    // Schnellweg: Videobild 1:1 ohne jede Umrechnung (Export in Originalgröße): Zeilen kopieren statt jedes Pixel
+    // abzutasten. Videobilder sind deckend, `over` mit Deckkraft 1 ergäbe genau dasselbe.
+    let plain = matches!(d.src, Src::Frame(_))
+        && d.orient.is_none()
+        && cl == 0.0 && ct == 0.0 && cr == 0.0 && cb == 0.0
+        && (k - 1.0).abs() < 1e-6
+        && ang == 0.0
+        && d.stab.is_none()
+        && fx.chroma.is_none()
+        && !fxn
+        && d.mask.is_none()
+        && d.iris.is_none()
+        && d.wipe_x.is_none()
+        && d.wipe_y.is_none()
+        && d.alpha >= 1.0;
+    let (ox, oy) = (center.0 - hw, center.1 - hh);
+    if plain && (ox - ox.round()).abs() < 1e-3 && (oy - oy.round()).abs() < 1e-3 {
+        let (ox, oy) = (ox.round() as i64, oy.round() as i64);
+        // sichtbarer Bereich in Ziel- und Quellkoordinaten
+        let xa = (x0 as i64).max(ox).max(0) as usize;
+        let xb = (x1 as i64).min(ox + sw as i64).min(dw as i64).max(xa as i64) as usize;
+        if xa < xb {
+            par_rows(&mut dst[y0 * dw * 4..y1 * dw * 4], dw * 4, |first, band| {
+                for (i, row) in band.chunks_exact_mut(dw * 4).enumerate() {
+                    let sy = (y0 + first + i) as i64 - oy;
+                    if sy < 0 || sy >= sh as i64 {
+                        continue;
+                    }
+                    let sx = (xa as i64 - ox) as usize;
+                    let src = &spx[(sy as usize * sw + sx) * 4..(sy as usize * sw + sx + (xb - xa)) * 4];
+                    row[xa * 4..xb * 4].copy_from_slice(src);
+                }
+            });
+        }
         return;
     }
     par_rows(&mut dst[y0 * dw * 4..y1 * dw * 4], dw * 4, |first, band| {

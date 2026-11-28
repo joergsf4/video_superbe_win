@@ -369,29 +369,34 @@ unsafe fn encoder_info(writer: &IMFSinkWriter, stream: u32) -> Option<(String, b
 pub fn rgba_to_nv12(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
     let mut out = vec![0u8; w * h * 3 / 2];
     let (yp, uv) = out.split_at_mut(w * h);
-    for y in 0..h {
-        for x in 0..w {
-            let o = (y * w + x) * 4;
-            let (r, g, b) = (rgba[o] as f32, rgba[o + 1] as f32, rgba[o + 2] as f32);
-            let yy = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            yp[y * w + x] = (16.0 + yy * 219.0 / 255.0 + 0.5) as u8;
-        }
-    }
-    for cy in 0..h / 2 {
-        for cx in 0..w / 2 {
-            let (mut su, mut sv) = (0.0, 0.0);
-            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                let o = ((cy * 2 + dy) * w + cx * 2 + dx) * 4;
-                let (r, g, b) = (rgba[o] as f32, rgba[o + 1] as f32, rgba[o + 2] as f32);
+    // Zeilenbänder parallel (beim Export sonst ~14 ms je Full-HD-Bild auf einem Kern)
+    crate::render::par_rows(yp, w, |y0, band| {
+        for (ry, row) in band.chunks_mut(w).enumerate() {
+            let src = &rgba[(y0 + ry) * w * 4..(y0 + ry + 1) * w * 4];
+            for (x, px) in row.iter_mut().enumerate() {
+                let (r, g, b) = (src[x * 4] as f32, src[x * 4 + 1] as f32, src[x * 4 + 2] as f32);
                 let yy = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                su += (b - yy) / 1.8556;
-                sv += (r - yy) / 1.5748;
+                *px = (16.0 + yy * 219.0 / 255.0 + 0.5) as u8;
             }
-            let i = cy * w + cx * 2;
-            uv[i] = (128.0 + su / 4.0 * 224.0 / 255.0 + 0.5).clamp(16.0, 240.0) as u8;
-            uv[i + 1] = (128.0 + sv / 4.0 * 224.0 / 255.0 + 0.5).clamp(16.0, 240.0) as u8;
         }
-    }
+    });
+    crate::render::par_rows(uv, w, |cy0, band| {
+        for (rcy, row) in band.chunks_mut(w).enumerate() {
+            let cy = cy0 + rcy;
+            for cx in 0..w / 2 {
+                let (mut su, mut sv) = (0.0, 0.0);
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let o = ((cy * 2 + dy) * w + cx * 2 + dx) * 4;
+                    let (r, g, b) = (rgba[o] as f32, rgba[o + 1] as f32, rgba[o + 2] as f32);
+                    let yy = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    su += (b - yy) / 1.8556;
+                    sv += (r - yy) / 1.5748;
+                }
+                row[cx * 2] = (128.0 + su / 4.0 * 224.0 / 255.0 + 0.5).clamp(16.0, 240.0) as u8;
+                row[cx * 2 + 1] = (128.0 + sv / 4.0 * 224.0 / 255.0 + 0.5).clamp(16.0, 240.0) as u8;
+            }
+        }
+    });
     out
 }
 
@@ -447,16 +452,24 @@ pub fn export(p: &Project, path: &Path, o: &ExportOpts, progress: &mut dyn FnMut
         let frames = (dur * fps as f64).ceil() as i64;
         let frame_dur = 10_000_000 / fps as i64;
         let mut a_done: i64 = 0;
+        let mut prof = [0f64; 4];
         for i in 0..frames {
             if !progress(i as f64 / frames as f64) {
                 let _ = writer.Finalize();
                 let _ = std::fs::remove_file(path);
                 return Err("Abgebrochen".into());
             }
+            let q0 = std::time::Instant::now();
             let rgba = renderer.render(p, t0 + i as f64 / fps as f64, w, h);
+            let q1 = std::time::Instant::now();
             let nv12 = rgba_to_nv12(&rgba, w, h);
+            let q2 = std::time::Instant::now();
             let s = sample_from(&nv12, i * 10_000_000 / fps as i64, frame_dur)?;
             writer.WriteSample(vi, &s).map_err(|er| format!("Video schreiben: {er}"))?;
+            let q3 = std::time::Instant::now();
+            prof[0] += (q1 - q0).as_secs_f64();
+            prof[1] += (q2 - q1).as_secs_f64();
+            prof[2] += (q3 - q2).as_secs_f64();
             if audio {
                 let target = ((i + 1) * RATE / fps as i64).min((dur * RATE as f64).ceil() as i64);
                 if target > a_done {
@@ -487,6 +500,10 @@ pub fn export(p: &Project, path: &Path, o: &ExportOpts, progress: &mut dyn FnMut
             }
         }
         writer.Finalize().map_err(|er| format!("Abschluss: {er}"))?;
+        if std::env::var_os("VSB_PERF_EXPORT").is_some() {
+            let n = frames.max(1) as f64 * 0.001;
+            eprintln!("Export je Bild: Rendern {:.1} ms, NV12 {:.1} ms, Codieren {:.1} ms", prof[0] / n, prof[1] / n, prof[2] / n);
+        }
     }
     if o.codec == VideoCodec::Hevc {
         // Media Foundation schreibt „hev1“; Apple (QuickTime, iPhone, Safari) spielt HEVC im MP4 nur als „hvc1“
@@ -733,6 +750,32 @@ mod tests {
         assert!(late[2] > 150 && late[0] < 90, "{late:?}");
         let before = px(0.2, &mut r);
         assert_eq!(before, [0, 0, 0], "vor dem Clip schwarz");
+    }
+
+    #[test]
+    fn plain_video_fast_path_matches_the_full_renderer() {
+        // Video 1:1 ohne Effekte wird zeilenweise kopiert; das Ergebnis muss dem normalen Weg entsprechen
+        let p = test_project();
+        let mp4 = std::env::temp_dir().join("video-superbe-tests").join("export_fastpath.mp4");
+        export(&p, &mp4, &ExportOpts::from_project(&p), &mut |_| true).unwrap();
+        let info = crate::video::probe(&mp4).unwrap();
+        let mut q = Project::default();
+        let a = MediaAsset { path: mp4.to_string_lossy().into_owned(), name: "v".into(), duration: info.duration, has_video: true, width: 320.0, height: 180.0, fps: info.fps, ..Default::default() };
+        let aid = a.id;
+        q.assets.push(a);
+        q.tracks[0].clips.push(clip(aid, 0.0, 2.0));
+        (q.render_width, q.render_height) = (320, 180);
+        let fast = Renderer::new().render(&q, 1.3, 320, 180);
+        q.tracks[0].clips[0].volume = 0.99999; // Deckkraft knapp unter 1: normaler Weg
+        let full = Renderer::new().render(&q, 1.3, 320, 180);
+        let max = fast.iter().zip(&full).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+        assert!(max <= 1, "Schnellweg weicht ab: {max}");
+        // um ganze Pixel verschoben: ebenfalls Schnellweg, Rand bleibt schwarz
+        q.tracks[0].clips[0].volume = 1.0;
+        q.tracks[0].clips[0].transform.x = 10.0 / 320.0;
+        let shifted = Renderer::new().render(&q, 1.3, 320, 180);
+        assert_eq!(&shifted[(90 * 320 + 5) * 4..(90 * 320 + 5) * 4 + 3], &[0, 0, 0], "links frei");
+        assert_eq!(&shifted[(90 * 320 + 20) * 4..(90 * 320 + 20) * 4 + 4], &fast[(90 * 320 + 10) * 4..(90 * 320 + 10) * 4 + 4]);
     }
 
     #[test]

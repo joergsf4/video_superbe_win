@@ -75,7 +75,7 @@ $bytes = [IO.File]::ReadAllBytes($Exe)
 $pe = [BitConverter]::ToInt32($bytes, 0x3c)
 Check "EXE ist x86-64 (64 Bit)" ([BitConverter]::ToUInt16($bytes, $pe + 4) -eq 0x8664)
 $dlls = [regex]::Matches([Text.Encoding]::ASCII.GetString($bytes), '(?i)\b[a-z0-9_\-]+\.dll') | ForEach-Object { $_.Value.ToLower() } | Sort-Object -Unique
-$allowed = 'kernel32|ntdll|user32|gdi32|shell32|ole32|combase|imm32|shcore|uxtheme|dwmapi|dbghelp|bcryptprimitives|[a-z]*opengl32|libegl|msvcrt|winmm|mf|mfplat|mfreadwrite|mfuuid|propsys|oleaut32|advapi32|api-ms-win-[a-z0-9\-]+|darkmode_explorerntdll|dkernel32|d3d11|dxgi|rpcrt4|userenv|ws2_32|atioglxx|nvoglv32|nvoglv64|igxprd32'
+$allowed = 'kernel32|ntdll|user32|gdi32|shell32|ole32|combase|imm32|shcore|uxtheme|dwmapi|dbghelp|bcrypt|bcryptprimitives|[a-z]*opengl32|libegl|msvcrt|winmm|mf|mfplat|mfreadwrite|mfuuid|propsys|oleaut32|advapi32|api-ms-win-[a-z0-9\-]+|darkmode_explorerntdll|dkernel32|d3d11|dxgi|rpcrt4|userenv|ws2_32|atioglxx|nvoglv32|nvoglv64|igxprd32'
 # Namen können im Zeichenketten-Bereich der EXE aneinanderhängen (…windowhandleuser32.dll): nur das Ende zählt
 $bad = $dlls | Where-Object { $_ -notmatch "($allowed)\.dll$" }
 Check "nur Windows-eigene DLLs importiert" (-not $bad) ($bad -join ", ")

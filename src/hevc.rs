@@ -179,6 +179,14 @@ pub struct Track {
     pub params: Vec<Vec<u8>>,
     pub samples: Vec<Sample>,
     pub audio: bool,
+    /// H.264 (`avc1`/`avc3`): Inhalt der `avcC`-Box; leer bei HEVC
+    pub avcc: Vec<u8>,
+}
+
+impl Track {
+    pub fn is_avc(&self) -> bool {
+        !self.avcc.is_empty()
+    }
 }
 
 fn be32(b: &[u8], o: usize) -> Option<u32> {
@@ -256,7 +264,17 @@ fn read_moov(f: &mut File) -> Result<Vec<u8>, String> {
 }
 
 /// Liest die erste HEVC-Videospur (`hvc1`/`hev1`). Fehler, wenn die Datei keine enthält.
+/// HEVC-Videospur der Datei (H.264-Spuren gelten hier als „keine HEVC-Spur“).
 pub fn parse_file(path: &Path) -> Result<Track, String> {
+    let t = parse_file_any(path)?;
+    if t.is_avc() {
+        return Err("Keine HEVC-Videospur gefunden".into());
+    }
+    Ok(t)
+}
+
+/// Erste Videospur, HEVC oder H.264.
+pub fn parse_file_any(path: &Path) -> Result<Track, String> {
     let mut f = File::open(path).map_err(|e| format!("Datei nicht lesbar: {e}"))?;
     let moov = read_moov(&mut f)?;
     parse_moov(&moov)
@@ -314,25 +332,30 @@ fn parse_video_trak(trak: &[u8], mdia: &[u8]) -> Option<Track> {
         return None;
     }
     let stbl = find(find(mdia, b"minf")?, b"stbl")?;
-    // Beschreibung: hvc1/hev1 + hvcC
+    // Beschreibung: hvc1/hev1 + hvcC bzw. avc1/avc3 + avcC
     let stsd = find(stbl, b"stsd")?;
     let entries = boxes(stsd.get(8..)?);
     let (fmt, entry) = entries.first()?;
-    if fmt != b"hvc1" && fmt != b"hev1" {
-        return None;
-    }
-    let hvcc = find(entry.get(78..)?, b"hvcC")?;
-    t.nal_len = (*hvcc.get(21)? & 3) as usize + 1;
-    let arrays = *hvcc.get(22)? as usize;
-    let mut p = 23;
-    for _ in 0..arrays {
-        let n = be16(hvcc, p + 1)? as usize;
-        p += 3;
-        for _ in 0..n {
-            let l = be16(hvcc, p)? as usize;
-            t.params.push(hvcc.get(p + 2..p + 2 + l)?.to_vec());
-            p += 2 + l;
+    if fmt == b"avc1" || fmt == b"avc3" {
+        let avcc = find(entry.get(78..)?, b"avcC")?;
+        t.nal_len = (*avcc.get(4)? & 3) as usize + 1;
+        t.avcc = avcc.to_vec();
+    } else if fmt == b"hvc1" || fmt == b"hev1" {
+        let hvcc = find(entry.get(78..)?, b"hvcC")?;
+        t.nal_len = (*hvcc.get(21)? & 3) as usize + 1;
+        let arrays = *hvcc.get(22)? as usize;
+        let mut p = 23;
+        for _ in 0..arrays {
+            let n = be16(hvcc, p + 1)? as usize;
+            p += 3;
+            for _ in 0..n {
+                let l = be16(hvcc, p)? as usize;
+                t.params.push(hvcc.get(p + 2..p + 2 + l)?.to_vec());
+                p += 2 + l;
+            }
         }
+    } else {
+        return None;
     }
 
     // Tabellen
